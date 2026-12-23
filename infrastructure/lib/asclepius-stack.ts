@@ -203,9 +203,9 @@ export class AsclepiusStack extends cdk.Stack {
       userPool,
       userPoolClientName: `asclepius-client-${stage}`,
       generateSecret: false, // Required for web applications
+      // The Amplify Authenticator signs in with SRP only, so plain USER_PASSWORD_AUTH is not allowed.
       authFlows: {
         userSrp: true,
-        userPassword: true,
       },
       oAuth: {
         flows: {

@@ -16,6 +16,16 @@ test('Cognito user pool allows admin-created users only', () => {
   });
 });
 
+test('User pool client allows SRP sign-in only, not USER_PASSWORD_AUTH', () => {
+  template.hasResourceProperties('AWS::Cognito::UserPoolClient', {
+    ExplicitAuthFlows: Match.arrayWith(['ALLOW_USER_SRP_AUTH']),
+  });
+  const clients = template.findResources('AWS::Cognito::UserPoolClient');
+  for (const c of Object.values(clients) as any[]) {
+    expect(c.Properties.ExplicitAuthFlows).not.toContain('ALLOW_USER_PASSWORD_AUTH');
+  }
+});
+
 test('Identity pool has no unauthenticated (guest) identities or role', () => {
   template.hasResourceProperties('AWS::Cognito::IdentityPool', {
     AllowUnauthenticatedIdentities: false,
