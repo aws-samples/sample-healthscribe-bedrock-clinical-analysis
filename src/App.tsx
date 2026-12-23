@@ -284,6 +284,7 @@ export function App() {
       <Authenticator
         className="custom-authenticator"
         variation="modal"
+        hideSignUp
         components={{
           Header: AuthHeader
         }}>

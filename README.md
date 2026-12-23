@@ -8,7 +8,7 @@ This solution combines cutting-edge AI technologies to provide:
 - **Real-time Audio Transcription** with AWS HealthScribe
 - **12 AI Domain Specialists** for comprehensive medical analysis
 - **Intelligent Care Plan Generation** with ICD-10 verification
-- **Healthcare Data Processing** with HIPAA considerations
+- **Healthcare Data Processing** sample (not HIPAA-ready as deployed; see [Security Considerations](#-security-considerations))
 - **Modern React Frontend** hosted on Amazon S3/CloudFront with Amazon Cognito authentication
 
 ## Architecture Diagram
@@ -123,6 +123,19 @@ npm install
 
 Your application should now be up and running!
 
+### Step 3: Add Users
+
+Self sign-up is turned off: only an administrator can create users. Every user you add can read and edit all patient, visit and transcript records in the deployment, so add only people who should see that data. Create a user with the AWS CLI (Cognito emails them a temporary password):
+
+```bash
+USER_POOL_ID=$(aws cloudformation describe-stacks --stack-name Asclepius-dev --query "Stacks[0].Outputs[?OutputKey=='UserPoolId'].OutputValue" --output text)
+aws cognito-idp admin-create-user --user-pool-id "$USER_POOL_ID" --username user@example.com --user-attributes Name=email,Value=user@example.com Name=email_verified,Value=true
+```
+
+You can also add users in the Amazon Cognito console under **User management > Users > Create user**.
+
+> **If you deployed an earlier version of this sample:** versions before this fix turned on Cognito self sign-up and gave every signed-in user read/write access to all DynamoDB tables, so anyone who signed up could read and change all records. Redeploy with the current code (Steps 1 and 2 above), or delete the stack (see [Cleanup](#-cleanup)). For an immediate stop until you can redeploy, turn off self sign-up: `aws cognito-idp update-user-pool --user-pool-id "$USER_POOL_ID" --admin-create-user-config AllowAdminCreateUserOnly=true` (this call resets user pool settings you don't pass, so redeploying is the better fix). Then review the users in the pool and remove any you don't recognize.
+
 ## 📊 System Components
 
 ### AI Specialists
@@ -185,11 +198,22 @@ For deployment issues:
 
 ## 🔒 Security Considerations
 
-- All data transmission uses HTTPS/WSS encryption
-- IAM roles follow least-privilege principles
-- VPC isolates resources with proper security groups
-- Healthcare data handling follows HIPAA guidelines
-- Certificate-based authentication for all endpoints
+This is sample code for demonstration and learning. It is not production-ready and is not HIPAA-ready as deployed. If you use it with real patient data or protected health information (PHI), you are responsible for using only HIPAA-eligible services, having a Business Associate Addendum (BAA) with AWS in place, and reviewing and hardening the deployment for your own security and compliance requirements. Use synthetic data for demos.
+
+What the sample does:
+
+- CloudFront and the Application Load Balancer redirect HTTP to HTTPS, and the streaming connection uses WSS with the ACM certificate you provide.
+- Only users an administrator creates can sign in (self sign-up is off), and sign-in uses SRP. The Cognito identity pool gives no guest credentials.
+- Signed-in users get only the DynamoDB actions the UI calls, on the sample's own tables. All signed-in users share one workspace: each can read and edit every patient, visit and transcript record in the deployment.
+- The S3 buckets block public access.
+
+Known limits you should address before any real use:
+
+- **The WebSocket streaming backend has no authentication.** The load balancer is internet-facing and the server does not check a Cognito token, so anyone who finds its URL can start HealthScribe streams (which you pay for) and write audio into the bucket, which feeds the processing pipeline.
+- **The service roles are broad.** The ECS task role uses the `AmazonS3FullAccess` and `AmazonTranscribeFullAccess` managed policies, and the Lambda role has S3 access on all buckets and `lambda:InvokeFunction` and `bedrock:InvokeModel` on all resources. Scope them to the sample's own resources.
+- The frontend calls DynamoDB directly with Cognito identity pool credentials. Per-user or per-clinic data isolation would need the data behind an authenticated API.
+- MFA is off, and DynamoDB point-in-time recovery is on only for the `prod` stage.
+- `amplify_outputs.json` (Cognito pool and client IDs) is part of the public web app bundle. That is expected for a single-page app; the IDs are not secrets.
 
 ## 🔧 Troubleshooting
 

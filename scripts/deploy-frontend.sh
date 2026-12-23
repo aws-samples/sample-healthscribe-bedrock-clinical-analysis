@@ -152,7 +152,7 @@ cat > amplify_outputs.json << EOF
       "require_symbols": true,
       "require_uppercase": true
     },
-    "unauthenticated_identities_enabled": true
+    "unauthenticated_identities_enabled": false
   },
   "version": "1.4"
 }
