@@ -173,7 +173,9 @@ export class AsclepiusStack extends cdk.Stack {
     // ===========================================
     const userPool = new cognito.UserPool(this, 'AsclepiusUserPool', {
       userPoolName: `asclepius-users-${stage}`,
-      selfSignUpEnabled: true,
+      // Users are created by an administrator only (see README "Adding users").
+      // Self sign-up would let anyone on the internet get credentials to the patient data.
+      selfSignUpEnabled: false,
       signInAliases: {
         email: true,
       },
@@ -215,7 +217,8 @@ export class AsclepiusStack extends cdk.Stack {
 
     const identityPool = new cognito.CfnIdentityPool(this, 'AsclepiusIdentityPool', {
       identityPoolName: `asclepius_identity_${stage}`,
-      allowUnauthenticatedIdentities: true,
+      // Only signed-in Cognito users get AWS credentials; no guest identities.
+      allowUnauthenticatedIdentities: false,
       cognitoIdentityProviders: [
         {
           clientId: userPoolClient.userPoolClientId,
@@ -224,7 +227,7 @@ export class AsclepiusStack extends cdk.Stack {
       ],
     });
 
-    // IAM roles for authenticated and unauthenticated users
+    // IAM role for authenticated users (no unauthenticated role: guest access is off)
     const authenticatedRole = new iam.Role(this, 'CognitoAuthenticatedRole', {
       assumedBy: new iam.FederatedPrincipal(
         'cognito-identity.amazonaws.com',
@@ -240,33 +243,30 @@ export class AsclepiusStack extends cdk.Stack {
       ),
     });
 
-    const unauthenticatedRole = new iam.Role(this, 'CognitoUnauthenticatedRole', {
-      assumedBy: new iam.FederatedPrincipal(
-        'cognito-identity.amazonaws.com',
-        {
-          StringEquals: {
-            'cognito-identity.amazonaws.com:aud': identityPool.ref,
-          },
-          'ForAnyValue:StringLike': {
-            'cognito-identity.amazonaws.com:amr': 'unauthenticated',
-          },
-        },
-        'sts:AssumeRoleWithWebIdentity'
-      ),
-    });
+    // Grant signed-in users only the DynamoDB actions the frontend calls (src/services/*,
+    // create-patient-form.tsx), per table. No DeleteItem, BatchWriteItem or wildcard actions.
+    // shortcut: records are shared by all clinicians in the pool (the app has no per-user
+    // ownership attribute), so access is limited by who can sign in, not per record. Move data
+    // access behind an authenticated API if per-user or per-clinic isolation is needed.
+    const frontendTableAccess: Array<[dynamodb.Table, string[]]> = [
+      [patientTable, ['dynamodb:Scan', 'dynamodb:GetItem', 'dynamodb:PutItem']],
+      [visitTable, ['dynamodb:Scan', 'dynamodb:Query', 'dynamodb:UpdateItem']],
+      [visitDataTable, ['dynamodb:Query', 'dynamodb:UpdateItem']],
+      [transcriptTable, ['dynamodb:GetItem']],
+    ];
+    for (const [table, actions] of frontendTableAccess) {
+      authenticatedRole.addToPolicy(new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions,
+        resources: [table.tableArn],
+      }));
+    }
 
-    // Grant DynamoDB permissions to authenticated users
-    visitDataTable.grantReadWriteData(authenticatedRole);
-    patientTable.grantReadWriteData(authenticatedRole);
-    visitTable.grantReadWriteData(authenticatedRole);
-    transcriptTable.grantReadWriteData(authenticatedRole);
-
-    // Attach roles to identity pool
+    // Attach the role to the identity pool
     new cognito.CfnIdentityPoolRoleAttachment(this, 'IdentityPoolRoleAttachment', {
       identityPoolId: identityPool.ref,
       roles: {
         authenticated: authenticatedRole.roleArn,
-        unauthenticated: unauthenticatedRole.roleArn,
       },
     });
 

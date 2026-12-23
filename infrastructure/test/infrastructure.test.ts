@@ -1,17 +1,41 @@
-// import * as cdk from 'aws-cdk-lib';
-// import { Template } from 'aws-cdk-lib/assertions';
-// import * as Infrastructure from '../lib/infrastructure-stack';
+import * as cdk from 'aws-cdk-lib';
+import { Template, Match } from 'aws-cdk-lib/assertions';
+import { AsclepiusStack } from '../lib/asclepius-stack';
 
-// example test. To run these tests, uncomment this file along with the
-// example resource in lib/infrastructure-stack.ts
-test('SQS Queue Created', () => {
-//   const app = new cdk.App();
-//     // WHEN
-//   const stack = new Infrastructure.InfrastructureStack(app, 'MyTestStack');
-//     // THEN
-//   const template = Template.fromStack(stack);
+// Synthesizes the stack once and checks that strangers cannot get access to patient data.
+const app = new cdk.App();
+const stack = new AsclepiusStack(app, 'TestStack', {
+  env: { account: '123456789012', region: 'us-east-1' },
+  stage: 'test',
+});
+const template = Template.fromStack(stack);
 
-//   template.hasResourceProperties('AWS::SQS::Queue', {
-//     VisibilityTimeout: 300
-//   });
+test('Cognito user pool allows admin-created users only', () => {
+  template.hasResourceProperties('AWS::Cognito::UserPool', {
+    AdminCreateUserConfig: { AllowAdminCreateUserOnly: true },
+  });
+});
+
+test('Identity pool has no unauthenticated (guest) identities or role', () => {
+  template.hasResourceProperties('AWS::Cognito::IdentityPool', {
+    AllowUnauthenticatedIdentities: false,
+  });
+  template.hasResourceProperties('AWS::Cognito::IdentityPoolRoleAttachment', {
+    Roles: Match.objectEquals({ authenticated: Match.anyValue() }),
+  });
+});
+
+test('Cognito authenticated role has no DynamoDB delete, batch write or wildcard actions', () => {
+  const policies = template.findResources('AWS::IAM::Policy', {
+    Properties: {
+      Roles: Match.arrayWith([{ Ref: Match.stringLikeRegexp('CognitoAuthenticatedRole') }]),
+    },
+  });
+  const actions = Object.values(policies).flatMap((p: any) =>
+    p.Properties.PolicyDocument.Statement.flatMap((s: any) => [].concat(s.Action)),
+  );
+  expect(actions.length).toBeGreaterThan(0);
+  for (const action of actions) {
+    expect(action).not.toMatch(/\*|DeleteItem|BatchWriteItem/);
+  }
 });

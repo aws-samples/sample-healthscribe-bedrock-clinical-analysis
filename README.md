@@ -123,6 +123,19 @@ npm install
 
 Your application should now be up and running!
 
+### Step 3: Add Users
+
+Self sign-up is turned off: only an administrator can create users. Every user you add can read and edit all patient, visit and transcript records in the deployment, so add only people who should see that data. Create a user with the AWS CLI (Cognito emails them a temporary password):
+
+```bash
+USER_POOL_ID=$(aws cloudformation describe-stacks --stack-name Asclepius-dev --query "Stacks[0].Outputs[?OutputKey=='UserPoolId'].OutputValue" --output text)
+aws cognito-idp admin-create-user --user-pool-id "$USER_POOL_ID" --username user@example.com --user-attributes Name=email,Value=user@example.com Name=email_verified,Value=true
+```
+
+You can also add users in the Amazon Cognito console under **User management > Users > Create user**.
+
+> **If you deployed an earlier version of this sample:** versions before this fix turned on Cognito self sign-up and gave every signed-in user read/write access to all DynamoDB tables, so anyone who signed up could read and change all records. Redeploy with the current code (Steps 1 and 2 above), or delete the stack (see [Cleanup](#-cleanup)). For an immediate stop until you can redeploy, turn off self sign-up: `aws cognito-idp update-user-pool --user-pool-id "$USER_POOL_ID" --admin-create-user-config AllowAdminCreateUserOnly=true` (this call resets user pool settings you don't pass, so redeploying is the better fix). Then review the users in the pool and remove any you don't recognize.
+
 ## 📊 System Components
 
 ### AI Specialists
