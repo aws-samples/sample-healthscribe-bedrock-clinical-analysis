@@ -206,11 +206,24 @@ What the sample does:
 - Only users an administrator creates can sign in (self sign-up is off), and sign-in uses SRP. The Cognito identity pool gives no guest credentials.
 - Signed-in users get only the DynamoDB actions the UI calls, on the sample's own tables. All signed-in users share one workspace: each can read and edit every patient, visit and transcript record in the deployment.
 - The S3 buckets block public access.
+- The WebSocket backend (`/stream`) accepts a connection only with a valid Cognito access token from this deployment's user pool and app client, and only from an allowed browser origin. It rejects other requests before any HealthScribe stream starts or anything is written to S3. `/health` stays open for the load balancer health check.
+- The service roles are scoped to what the code calls: the ECS task role can start HealthScribe streams, pass the HealthScribe role and write `audio-recordings/*` in the audio bucket; the Lambda role reads the audio bucket and calls Amazon Nova Micro through its US inference profile; the Step Functions role invokes only this stack's functions.
+
+WebSocket backend settings (set by the CDK stack on the ECS task; set them yourself for a local run of `server/server.mjs`, which refuses to start without them):
+
+| Variable | Value |
+|---|---|
+| `COGNITO_USER_POOL_ID` | User pool ID (stack output `UserPoolId`) |
+| `COGNITO_CLIENT_ID` | App client ID (stack output `UserPoolClientId`) |
+| `ALLOWED_ORIGINS` | Comma-separated browser origins, for example `https://d111111abcdef8.cloudfront.net,http://localhost:5173` |
+
+The stack sets `ALLOWED_ORIGINS` to the CloudFront URL. To allow more origins (a custom frontend domain, or `http://localhost:5173` for local development), deploy with `-c extraAllowedOrigins=https://app.example.com,http://localhost:5173`. The frontend sends the token from Amplify `fetchAuthSession` in the `Sec-WebSocket-Protocol` header as `asclepius.v1, <access token>`, so it never appears in a URL or access log.
 
 Known limits you should address before any real use:
 
-- **The WebSocket streaming backend has no authentication.** The load balancer is internet-facing and the server does not check a Cognito token, so anyone who finds its URL can start HealthScribe streams (which you pay for) and write audio into the bucket, which feeds the processing pipeline.
-- **The service roles are broad.** The ECS task role uses the `AmazonS3FullAccess` and `AmazonTranscribeFullAccess` managed policies, and the Lambda role has S3 access on all buckets and `lambda:InvokeFunction` and `bedrock:InvokeModel` on all resources. Scope them to the sample's own resources.
+- The token is checked when the WebSocket opens. A stream that is already open keeps running after the token expires, and there is no per-user limit on concurrent streams.
+- `transcribe:StartMedicalScribeStream` and `route53:ListHostedZones` are granted on `*` because IAM has no resource type for them.
+- `asclepius-HLhandler` writes FHIR bundles to a bucket named `asclepius-healthlake`, which this stack does not create. Its permission is limited to that bucket's `fhir-data/` prefix in your own account; create the bucket or change `HEALTHLAKE_BUCKET` if you enable HealthLake.
 - The frontend calls DynamoDB directly with Cognito identity pool credentials. Per-user or per-clinic data isolation would need the data behind an authenticated API.
 - MFA is off, and DynamoDB point-in-time recovery is on only for the `prod` stage.
 - `amplify_outputs.json` (Cognito pool and client IDs) is part of the public web app bundle. That is expected for a single-page app; the IDs are not secrets.

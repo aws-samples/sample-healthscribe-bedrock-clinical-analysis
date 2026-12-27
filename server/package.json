@@ -5,7 +5,7 @@
   "main": "server.mjs",
   "scripts": {
     "start": "node server.mjs",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "node --test auth.test.mjs"
   },
   "keywords": [],
   "author": "",
@@ -17,6 +17,7 @@
     "@aws-sdk/credential-provider-env": "^3.775.0",
     "@aws-sdk/credential-providers": "^3.775.0",
     "@smithy/node-http-handler": "^4.0.4",
+    "aws-jwt-verify": "^5.2.1",
     "cors": "^2.8.5",
     "dotenv": "^16.5.0",
     "express": "^5.1.0",

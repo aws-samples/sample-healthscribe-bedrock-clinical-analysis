@@ -1,5 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
 import Button from '@cloudscape-design/components/button';
+import { fetchAuthSession } from 'aws-amplify/auth';
+
+// Must match WS_PROTOCOL in server/auth.mjs.
+const WS_PROTOCOL = 'asclepius.v1';
 interface StartTranscriptionButtonProps {
   onTranscriptionUpdate: (transcription: string, isPartial: boolean) => void;
   onSessionStart?: (sessionId: string) => void;  
@@ -81,8 +85,19 @@ const StartTranscriptionButton: React.FC<StartTranscriptionButtonProps> = ({onTr
         console.error('WebSocket endpoint not configured. Set VITE_WEBSOCKET_ENDPOINT environment variable.');
         return;
       }
+      // The server only accepts /stream with a Cognito access token from this app's user pool.
+      // Browsers can't set an Authorization header on a WebSocket, so the token goes in the
+      // Sec-WebSocket-Protocol header next to the app subprotocol. That keeps it out of the URL,
+      // where it would land in ALB access logs and browser history.
+      const session = await fetchAuthSession();
+      const accessToken = session.tokens?.accessToken?.toString();
+      if (!accessToken) {
+        console.error('Not signed in: no Cognito access token for the WebSocket connection.');
+        await stopTranscription();
+        return;
+      }
       console.log('Connecting to WebSocket endpoint:', wsEndpoint);
-      wsRef.current = new WebSocket(`${wsEndpoint}/stream`);
+      wsRef.current = new WebSocket(`${wsEndpoint}/stream`, [WS_PROTOCOL, accessToken]);
       
       wsRef.current.onopen = () => {
         console.log('WebSocket connected to backend server');
