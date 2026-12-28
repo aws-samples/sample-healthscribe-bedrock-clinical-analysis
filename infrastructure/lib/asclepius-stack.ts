@@ -274,12 +274,12 @@ export class AsclepiusStack extends cdk.Stack {
     // IAM Roles
     // ===========================================
     const lambdaExecutionRole = this.createLambdaExecutionRole(visitDataTable, patientTable, visitTable, transcriptTable, audioBucket); // Removed openSearchDomain parameter
-    const stepFunctionsRole = this.createStepFunctionsRole();
 
     // ===========================================
     // Lambda Functions
     // ===========================================
     const lambdaFunctions = this.createLambdaFunctions(lambdaExecutionRole, stage);
+    const stepFunctionsRole = this.createStepFunctionsRole(lambdaFunctions, visitDataTable);
 
     // ===========================================
     // S3 Trigger for Extract Session ID Lambda
@@ -317,21 +317,6 @@ export class AsclepiusStack extends cdk.Stack {
     transcriptProcessingRule.addTarget(new targets.SfnStateMachine(visitDbWorkflow));
 
     // ===========================================
-    // ECS Cluster and Service
-    // ===========================================
-    const ecsCluster = this.createEcsCluster(
-      vpc,
-      stage,
-      certificateArn.valueAsString,
-      domainName.valueAsString,
-      audioBucket,
-      visitDataTable,
-      patientTable,
-      visitTable,
-      transcriptTable
-    );
-
-    // ===========================================
     // CloudFront Distribution for Frontend
     // ===========================================
     const originAccessIdentity = new cloudfront.OriginAccessIdentity(this, 'FrontendOAI', {
@@ -363,6 +348,29 @@ export class AsclepiusStack extends cdk.Stack {
         },
       ],
     });
+
+    // Browser origins allowed to open the WebSocket and call the backend: the CloudFront site,
+    // plus any listed in the `extraAllowedOrigins` context value (comma-separated, for example a
+    // custom frontend domain or http://localhost:5173 for local development).
+    const extraAllowedOrigins = String(this.node.tryGetContext('extraAllowedOrigins') ?? '')
+      .split(',')
+      .map((origin) => origin.trim())
+      .filter(Boolean);
+    const allowedOrigins = [`https://${distribution.distributionDomainName}`, ...extraAllowedOrigins];
+
+    // ===========================================
+    // ECS Cluster and Service
+    // ===========================================
+    const ecsCluster = this.createEcsCluster(
+      vpc,
+      stage,
+      certificateArn.valueAsString,
+      domainName.valueAsString,
+      audioBucket,
+      userPool,
+      userPoolClient,
+      allowedOrigins
+    );
 
     // ===========================================
     // Outputs
@@ -509,40 +517,42 @@ export class AsclepiusStack extends cdk.Stack {
     visitTable.grantReadWriteData(role);
     transcriptTable.grantReadWriteData(role);
 
-    // Bedrock permissions
+    // Bedrock: the agent, orchestrator and care-plan Lambdas call InvokeModel with the US
+    // cross-Region inference profile us.amazon.nova-micro-v1:0. The agents create their client in
+    // us-east-1, the others in the stack Region, so the profile is allowed in both. A cross-Region
+    // profile also needs the foundation model in every destination Region of the US profile
+    // (us-east-1, us-east-2, us-west-2, per the Amazon Nova Micro model card).
+    const bedrockModelId = 'amazon.nova-micro-v1:0';
+    const inferenceProfileRegions = Array.from(new Set(['us-east-1', this.region]));
     role.addToPolicy(new iam.PolicyStatement({
       effect: iam.Effect.ALLOW,
-      actions: [
-        'bedrock:InvokeModel',
-        'bedrock:InvokeModelWithResponseStream',
+      actions: ['bedrock:InvokeModel'],
+      resources: [
+        ...inferenceProfileRegions.map(
+          (region) => `arn:aws:bedrock:${region}:${this.account}:inference-profile/us.${bedrockModelId}`
+        ),
+        ...['us-east-1', 'us-east-2', 'us-west-2'].map(
+          (region) => `arn:aws:bedrock:${region}::foundation-model/${bedrockModelId}`
+        ),
       ],
-      resources: ['*'],
     }));
 
-    // HealthScribe permissions
+    // S3: the Lambdas only read HealthScribe output and transcripts from the audio bucket.
+    audioBucket.grantRead(role);
+
+    // asclepius-HLhandler writes FHIR bundles to the HealthLake staging bucket named in its code
+    // (HEALTHLAKE_BUCKET, default "asclepius-healthlake"). That bucket is not part of this stack, so
+    // the write is limited to that bucket name, its fhir-data/ prefix and buckets in this account.
     role.addToPolicy(new iam.PolicyStatement({
       effect: iam.Effect.ALLOW,
-      actions: [
-        'transcribe:StartMedicalTranscriptionJob',
-        'transcribe:GetMedicalTranscriptionJob',
-        'transcribe:ListMedicalTranscriptionJobs',
-      ],
-      resources: ['*'],
+      actions: ['s3:PutObject'],
+      resources: ['arn:aws:s3:::asclepius-healthlake/fhir-data/*'],
+      conditions: {
+        StringEquals: { 's3:ResourceAccount': this.account },
+      },
     }));
 
-    // S3 permissions for HealthScribe and audio bucket
-    audioBucket.grantReadWrite(role);
-    role.addToPolicy(new iam.PolicyStatement({
-      effect: iam.Effect.ALLOW,
-      actions: [
-        's3:GetObject',
-        's3:PutObject',
-        's3:DeleteObject',
-      ],
-      resources: ['arn:aws:s3:::*'],
-    }));
-
-    // EventBridge permissions for publishing events
+    // EventBridge: asclepius-extract-session-id publishes to the default event bus.
     role.addToPolicy(new iam.PolicyStatement({
       effect: iam.Effect.ALLOW,
       actions: [
@@ -550,7 +560,6 @@ export class AsclepiusStack extends cdk.Stack {
       ],
       resources: [
         `arn:aws:events:${this.region}:${this.account}:event-bus/default`,
-        `arn:aws:events:${this.region}:${this.account}:event-bus/*`,
       ],
     }));
 
@@ -571,7 +580,10 @@ export class AsclepiusStack extends cdk.Stack {
     return role;
   }
 
-  private createStepFunctionsRole(): iam.Role {
+  private createStepFunctionsRole(
+    lambdaFunctions: { [key: string]: lambda.Function },
+    visitDataTable: dynamodb.Table
+  ): iam.Role {
     const role = new iam.Role(this, 'StepFunctionsRole', {
       assumedBy: new iam.CompositePrincipal(
         new iam.ServicePrincipal('states.amazonaws.com'),
@@ -579,23 +591,23 @@ export class AsclepiusStack extends cdk.Stack {
       ),
     });
 
+    // The workflows invoke only this stack's functions (the ARNs replaceArnsInDefinition writes in).
+    const functionArns = Object.values(lambdaFunctions).map((fn) => fn.functionArn);
     role.addToPolicy(new iam.PolicyStatement({
       effect: iam.Effect.ALLOW,
       actions: [
         'lambda:InvokeFunction',
       ],
-      resources: ['*'],
+      resources: [...functionArns, ...functionArns.map((arn) => `${arn}:*`)],
     }));
 
+    // The main workflow's only DynamoDB step is dynamodb:putItem on the visit data table.
     role.addToPolicy(new iam.PolicyStatement({
       effect: iam.Effect.ALLOW,
       actions: [
         'dynamodb:PutItem',
-        'dynamodb:GetItem',
-        'dynamodb:UpdateItem',
-        'dynamodb:DeleteItem',
       ],
-      resources: ['*'],
+      resources: [visitDataTable.tableArn],
     }));
 
     return role;
@@ -760,12 +772,11 @@ export class AsclepiusStack extends cdk.Stack {
     vpc: ec2.Vpc,
     stage: string,
     certificateArn: string,
-    domainName?: string,
-    audioBucket?: s3.Bucket,
-    visitDataTable?: dynamodb.Table,
-    patientTable?: dynamodb.Table,
-    visitTable?: dynamodb.Table,
-    transcriptTable?: dynamodb.Table
+    domainName: string,
+    audioBucket: s3.Bucket,
+    userPool: cognito.UserPool,
+    userPoolClient: cognito.UserPoolClient,
+    allowedOrigins: string[]
   ): ecs.Cluster {
     const cluster = new ecs.Cluster(this, 'AsclepiusCluster', {
       clusterName: `asclepius-cluster-${stage}`,
@@ -779,24 +790,43 @@ export class AsclepiusStack extends cdk.Stack {
       removalPolicy: cdk.RemovalPolicy.DESTROY, // Always delete log groups on stack deletion
     });
 
-    // Create a custom task role with the exact managed policies from the working configuration
-    const taskRole = new iam.Role(this, 'AsclepiusTaskRole', {
-      assumedBy: new iam.CompositePrincipal(
-        new iam.ServicePrincipal('ecs-tasks.amazonaws.com'),
-        new iam.ServicePrincipal('transcribe.streaming.amazonaws.com')
-      ),
-      description: 'Role for Asclepius ECS tasks',
-      managedPolicies: [
-        iam.ManagedPolicy.fromAwsManagedPolicyName('AmazonS3FullAccess'),
-        iam.ManagedPolicy.fromAwsManagedPolicyName('AmazonTranscribeFullAccess')
-      ]
+    // Role HealthScribe assumes (ResourceAccessRoleArn in server.mjs) to write post-stream
+    // analytics into the audio bucket. Per the HealthScribe docs it needs s3:PutObject only.
+    const healthScribeRole = new iam.Role(this, 'HealthScribeResourceAccessRole', {
+      assumedBy: new iam.ServicePrincipal('transcribe.streaming.amazonaws.com', {
+        conditions: { StringEquals: { 'aws:SourceAccount': this.account } },
+      }),
+      description: 'Lets AWS HealthScribe write post-stream analytics to the Asclepius audio bucket',
     });
+    healthScribeRole.addToPolicy(new iam.PolicyStatement({
+      effect: iam.Effect.ALLOW,
+      actions: ['s3:PutObject'],
+      resources: [audioBucket.bucketArn, audioBucket.arnForObjects('*')],
+    }));
 
-    // Add IAM PassRole permission to allow the task to pass its own role to HealthScribe
-    taskRole.addToPrincipalPolicy(new iam.PolicyStatement({
+    // Task role: only what server/server.mjs calls.
+    const taskRole = new iam.Role(this, 'AsclepiusTaskRole', {
+      assumedBy: new iam.ServicePrincipal('ecs-tasks.amazonaws.com'),
+      description: 'Role for Asclepius ECS tasks',
+    });
+    // StartMedicalScribeStream has no resource type in the IAM service authorization reference,
+    // so it can only be granted on "*".
+    taskRole.addToPolicy(new iam.PolicyStatement({
+      effect: iam.Effect.ALLOW,
+      actions: ['transcribe:StartMedicalScribeStream'],
+      resources: ['*'],
+    }));
+    // server.mjs passes the HealthScribe role as ResourceAccessRoleArn.
+    taskRole.addToPolicy(new iam.PolicyStatement({
       effect: iam.Effect.ALLOW,
       actions: ['iam:PassRole'],
-      resources: [taskRole.roleArn]
+      resources: [healthScribeRole.roleArn],
+    }));
+    // server.mjs saves each recording as audio-recordings/<sessionId>.wav.
+    taskRole.addToPolicy(new iam.PolicyStatement({
+      effect: iam.Effect.ALLOW,
+      actions: ['s3:PutObject'],
+      resources: [audioBucket.arnForObjects('audio-recordings/*')],
     }));
 
     // Create a separate task execution role with the exact managed policy from the working configuration
@@ -818,12 +848,14 @@ export class AsclepiusStack extends cdk.Stack {
         environment: {
           STAGE: stage,
           AWS_REGION: this.region,
-          AUDIO_BUCKET_NAME: audioBucket?.bucketName || '',
-          HEALTHSCRIBE_OUTPUT_BUCKET: audioBucket?.bucketName || '',
-          VISIT_DATA_TABLE: visitDataTable?.tableName || '',
-          PATIENT_TABLE: patientTable?.tableName || '',
-          VISIT_TABLE: visitTable?.tableName || '',
-          TRANSCRIPT_TABLE: transcriptTable?.tableName || '',
+          AUDIO_BUCKET_NAME: audioBucket.bucketName,
+          HEALTHSCRIBE_OUTPUT_BUCKET: audioBucket.bucketName,
+          HEALTHSCRIBE_ROLE_ARN: healthScribeRole.roleArn,
+          // The server verifies a Cognito access token from this pool and client on every
+          // /stream connection, and only accepts browser origins from ALLOWED_ORIGINS.
+          COGNITO_USER_POOL_ID: userPool.userPoolId,
+          COGNITO_CLIENT_ID: userPoolClient.userPoolClientId,
+          ALLOWED_ORIGINS: cdk.Fn.join(',', allowedOrigins),
         },
         // Use the explicit log group
         logDriver: ecs.LogDrivers.awsLogs({
@@ -885,15 +917,21 @@ export class AsclepiusStack extends cdk.Stack {
         inlinePolicies: {
           Route53Access: new iam.PolicyDocument({
             statements: [
+              // ListHostedZones has no resource type, so it can only be granted on "*".
+              new iam.PolicyStatement({
+                effect: iam.Effect.ALLOW,
+                actions: ['route53:ListHostedZones'],
+                resources: ['*'],
+              }),
+              // The zone is looked up by name at deploy time, so its ID is not known here.
               new iam.PolicyStatement({
                 effect: iam.Effect.ALLOW,
                 actions: [
-                  'route53:ListHostedZones',
                   'route53:GetHostedZone',
                   'route53:ChangeResourceRecordSets',
                   'route53:ListResourceRecordSets'
                 ],
-                resources: ['*'],
+                resources: ['arn:aws:route53:::hostedzone/*'],
               }),
             ],
           }),
@@ -1102,33 +1140,18 @@ def send_response(event, context, status, data):
       description: 'DNS setup instructions (if manual configuration needed)'
     });
 
-    // Set the HEALTHSCRIBE_ROLE_ARN environment variable to the task role ARN
     const container = fargateService.taskDefinition.defaultContainer;
     if (container) {
-      container.addEnvironment('HEALTHSCRIBE_ROLE_ARN', taskRole.roleArn);
-
       // Add AWS_SDK_LOAD_CONFIG to ensure SDK loads credentials properly
       container.addEnvironment('AWS_SDK_LOAD_CONFIG', '1');
     }
 
-    // Grant additional permissions to DynamoDB tables if needed
-    if (visitDataTable) {
-      visitDataTable.grantReadWriteData(taskRole);
-    }
-    if (patientTable) {
-      patientTable.grantReadWriteData(taskRole);
-    }
-    if (visitTable) {
-      visitTable.grantReadWriteData(taskRole);
-    }
-    if (transcriptTable) {
-      transcriptTable.grantReadWriteData(taskRole);
-    }
+    // The server does not use DynamoDB, so the task role gets no table access.
 
     // Output the task role ARN for reference
     new cdk.CfnOutput(this, 'TaskRoleArn', {
       value: taskRole.roleArn,
-      description: 'ECS Task Role ARN used for HealthScribe',
+      description: 'ECS task role ARN for the WebSocket backend',
       exportName: `Asclepius-${stage}-TaskRoleArn`
     });
 

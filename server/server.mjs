@@ -10,21 +10,46 @@ import wav from 'wav';
 import { Readable } from 'stream';
 import { v4 as uuidv4 } from 'uuid';
 import dotenv from 'dotenv';
+import {
+  loadAuthConfig,
+  createVerifier,
+  createUpgradeAuthenticator,
+  attachAuthenticatedUpgrade,
+  handleProtocols,
+} from './auth.mjs';
 
 dotenv.config();
+// Throws if COGNITO_USER_POOL_ID, COGNITO_CLIENT_ID or ALLOWED_ORIGINS is missing.
+const authConfig = loadAuthConfig();
 const app = express();
-app.use(cors());
+app.use(cors({ origin: authConfig.allowedOrigins }));
 const server = http.createServer(app);
 
+// Unauthenticated on purpose: the ALB target group health check calls it.
 app.get('/health', (req, res) => {
   res.status(200).send('OK');
 });
 
 const wss = new WebSocketServer({
-  server,
-  path: '/stream',
+  noServer: true, // upgrades go through attachAuthenticatedUpgrade below
+  handleProtocols,
   perMessageDeflate: false, // Disable compression for better performance
   maxPayload: 65536 // Increase max payload size
+});
+
+// Every /stream upgrade needs an allowed Origin and a valid Cognito access token from this
+// deployment's user pool and app client. Rejected requests never reach the 'connection'
+// handler, so no HealthScribe stream starts and nothing is written to S3.
+const verifier = createVerifier(authConfig);
+attachAuthenticatedUpgrade(
+  server,
+  wss,
+  createUpgradeAuthenticator({ verifier, allowedOrigins: authConfig.allowedOrigins }),
+  '/stream'
+);
+verifier.hydrate().catch((error) => {
+  // Not fatal: the verifier fetches the JWKS again on the first connection.
+  console.error('Could not prefetch Cognito JWKS:', error.message);
 });
 const sampleRateHertz = 16000
 
